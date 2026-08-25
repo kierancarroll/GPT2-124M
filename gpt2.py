@@ -3,8 +3,16 @@ import torch
 import torch.nn as nn
 from torch.nn import functional as F
 import math
-
+import tiktoken
 from transformers import GPT2LMHeadModel
+
+device = "cpu"
+if torch.cuda.is_available():
+    device = "cuda"
+elif torch.backends.mps.is_available():
+    device = "mps"
+
+print(f"using device: {device}")
 
 class CausalSelfAttention(nn.Module):
     def __init__(self, config):
@@ -14,6 +22,7 @@ class CausalSelfAttention(nn.Module):
         self.c_attn = nn.Linear(config.n_embd, 3 * config.n_embd)
         #output projection
         self.c_proj = nn.Linear(config.n_embd, config.n_embd)
+        self.c_proj.residual_flag = True
         #regularization
         self.n_head = config.n_head
         self.n_embd = config.n_embd
@@ -56,6 +65,7 @@ class MLP(nn.Module):
         self.c_fc = nn.Linear(config.n_embd, 4 * config.n_embd)
         self.gelu = nn.GELU(approximate = 'tanh')
         self.c_proj = nn.Linear(4 * config.n_embd, config.n_embd)
+        self.c_proj.residual_flag = True
 
     def forward(self, x):
         return self.c_proj(self.gelu(self.c_fc(x)))
@@ -63,9 +73,9 @@ class MLP(nn.Module):
 class Block(nn.Module):
     def __init__(self, config):
         super().__init__()
-        self.ln_1 = nn.LayerNorm(config.n_embd)
+        self.ln_1 = nn.LayerNorm(config.n_embd) #already initialized inline with gpt2 paper
         self.attn = CausalSelfAttention(config)
-        self.ln_2 = nn.LayerNorm(config.n_embd)
+        self.ln_2 = nn.LayerNorm(config.n_embd) #already initialized inline with gpt2 paper
         self.mlp = MLP(config)
 
     def forward(self, x):
@@ -94,8 +104,30 @@ class GPT(nn.Module):
         ))
         self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias = False )
 
-    def forward(self, x):
-        # x is a batch of token indices of shape (B, T)
+        # weight sharing between token input embeddings and output classifier embeddings following original gpt2 implementation:
+        #note this saves 768*50257 = 39 million params which is 30% of all model params
+        # so this might lead to better performance since if you dont train the model long enough, you train less parameters so in that time
+        # they can be optimized better since you are more efficient since you use them twice so double the amount of gradient signals
+        self.transformer.wte.weight = self.lm_head.weight
+
+        # init weights
+        self.apply(self.__init__weights) 
+
+    def __init__weights(self, module):
+        if isinstance(module, nn.Linear):
+            std = 0.02 #0.02 is roughly inline with Xavier intialization for the gpt2 series model sizes
+            if hasattr(module, 'residual_flag'):
+                #scale std of weights in proj right before residual addition down by 1/sqrt(# residual additions), 
+                # to prevent std from blowing up due to residual additions
+                std *= (2 * self.config.n_layer) ** -0.5
+            torch.nn.init.normal_(module.weight, mean = 0.0, std=std) 
+            if module.bias is not None:
+                torch.nn.init.zeros_(module.bias)
+        elif isinstance(module, nn.Embedding):
+            torch.nn.init.normal_(module.weight, mean = 0.0, std=0.02)
+
+    def forward(self, x, y = None):
+        # x is a batch of token indices of shape (B, T), Y are ground truth labels of shape (B, T)
         B, T = x.size() 
         assert T <= self.config.block_size, f"Input cannot be longer than {self.config.block_size} tokens"
 
@@ -113,7 +145,11 @@ class GPT(nn.Module):
         x = self.transformer['ln_f'](x) # Shape (B, T, n_embd)
         logits = self.lm_head(x) # Shape (B, T, vocab_size)
 
-        return logits
+        loss = None
+        if y is not None:
+            loss = F.cross_entropy(logits.view(-1, self.config.vocab_size), y.flatten())
+
+        return logits, loss
 
     @classmethod
     def from_pretrained(cls, model_type):
@@ -162,3 +198,56 @@ class GPT(nn.Module):
                     sd[k].copy_(sd_hf[k])
 
         return model
+
+class DataLoaderLite:
+    def __init__(self, B, T):
+        self.B = B
+        self.T = T
+
+        with open('input.txt', 'r') as f:
+            text = f.read()
+
+        enc = tiktoken.get_encoding('gpt2')
+        self.tokens = enc.encode(text)
+
+        print(f"loaded {len(self.tokens)} tokens!")
+        print(f"1 epoch is {len(self.tokens) // (B*T)} batches")
+
+        # current batch step
+        self.current_step = 0
+
+    def next_batch(self):
+        B, T = self.B, self.T
+        batch = torch.tensor(self.tokens[self.current_step:self.current_step + B*T+1])
+        x_batch = batch[:-1].view(B, T) #inputs
+        y_batch = batch[1:].view(B, T) #targets
+
+        #advance current position in text.
+        # not by B*T+1 since last token wasn't trained on yet, only used as target (for last pos of training)
+        self.current_step += B*T 
+
+        # if run out of bounds (within last B*T tokens of seq), cant form batch anymore (need B*T+1 tokens for that), so reset.
+        # might ignore the last up to B*T tokens of text for training, but it is what it is
+        if  self.current_step + B*T + 1 > len(self.tokens):
+            self.current_step = 0
+
+        return x_batch, y_batch
+
+torch.manual_seed(2003)
+if torch.cuda.is_available():
+    torch.cuda.manual_seed(2003)
+
+train_loader = DataLoaderLite(4, 32)
+
+#run input through model
+model = GPT(GPTConfig())
+model.to(device)
+optimizer = torch.optim.AdamW(model.parameters(), lr = 3e-4)
+for i in range(50):
+    x, y = train_loader.next_batch()
+    x, y = x.to(device), y.to(device )
+    optimizer.zero_grad()
+    logits, loss = model(x, y)
+    loss.backward()
+    optimizer.step()
+    print(f"step: {i}, loss: {loss.item()}") #.item() moves the number(s) to cpu and makes it float

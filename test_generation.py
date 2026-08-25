@@ -39,11 +39,11 @@ while x.size(1) < max_length:
         # take logits at last position
         logits_last_pos = logits[:, -1, :] # (B, 1, vocab_size)
         #get probabilities
-        probs = F.softmax(logits_last_pos, dim = -1)
+        probs = F.softmax(logits_last_pos, dim = -1) # (B, 1, vocab_size)
         # get topk (k=50) tokens, huggingface default
         topk_probs, topk_indices = torch.topk(probs, 50, dim = -1) # both (B, topk) = (5, 50)
         # sample token from top 50 tokens
-        indices = torch.multinomial(topk_probs, 1)
+        indices = torch.multinomial(topk_probs, 1) # (B, 1)
         # gather corresponding token indices
         new_token_indices = torch.gather(topk_indices, -1, indices)
         #append new tokens to sequences
@@ -55,5 +55,3 @@ for i in range(num_return_sequences):
     tokens = x[i, :max_length].tolist()
     decoded = enc.decode(tokens)
     print(">", decoded)
-
-
