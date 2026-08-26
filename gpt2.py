@@ -5,6 +5,8 @@ from torch.nn import functional as F
 import math
 import tiktoken
 from transformers import GPT2LMHeadModel
+import time
+import inspect
 
 device = "cpu"
 if torch.cuda.is_available():
@@ -26,8 +28,8 @@ class CausalSelfAttention(nn.Module):
         #regularization
         self.n_head = config.n_head
         self.n_embd = config.n_embd
-        self.register_buffer("bias", torch.tril(torch.ones(config.block_size, config.block_size))
-                             .view(1, 1, config.block_size, config.block_size))
+        # self.register_buffer("bias", torch.tril(torch.ones(config.block_size, config.block_size))
+        #                      .view(1, 1, config.block_size, config.block_size))
 
     def forward(self, x):
         B, T, C = x.size()
@@ -40,15 +42,22 @@ class CausalSelfAttention(nn.Module):
         k = k.view(B, T, self.n_head, self.n_embd // self.n_head).transpose(-2, -3) #B, nh, T, hs
         v = v.view(B, T, self.n_head, self.n_embd // self.n_head).transpose(-2, -3) #B, nh, T, hs
 
-        # all queries attend to all keys (large (T,T) attention matrix
-        att = (q @ k.transpose(-1, -2)) / math.sqrt(k.size(-1)) # B, nh, T, T
-        # aply causal mask
-        att = att.masked_fill(self.bias[:, :, :T, :T] == 0, float('-inf')) # B, nh, T, T
-        #convert to probability dist
-        att = F.softmax(att, dim = -1) # B, nh, T, T
+        # # Traditional (regular self-attention)
+        # # all queries attend to all keys (large (T,T) attention matrix
+        # att = (q @ k.transpose(-1, -2)) / math.sqrt(k.size(-1)) # B, nh, T, T
+        # # aply causal mask
+        # att = att.masked_fill(self.bias[:, :, :T, :T] == 0, float('-inf')) # B, nh, T, T
+        # #convert to probability dist
+        # att = F.softmax(att, dim = -1) # B, nh, T, T
+        # #attend to value vectors according to attention pattern
+        # y = att @ v #B, nh, T, hs
 
-        #attend to value vectors according to attention pattern
-        y = att @ v #B, nh, T, hs
+        # Flash attention: more FLOPS, but much more efficient with moving memory to and from HBM by never materializing 
+        # the TxT attention matrix and using an online normalization trick for softmax calculation.
+        # Essentially an algorithmic rewrite of the 4 steps above to produce one faster fused kernel.
+        # Sped up training by another 50%
+        y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+
         # move heads side by side again
         y = y.transpose(1,2).contiguous().view(B, T, C)
 
@@ -143,7 +152,9 @@ class GPT(nn.Module):
 
         #send input throught final layer norm and classifier head
         x = self.transformer['ln_f'](x) # Shape (B, T, n_embd)
+        # print(f" final x num elements: {x.numel()}")
         logits = self.lm_head(x) # Shape (B, T, vocab_size)
+        # print(f" final logits num elements: {logits.numel()}")
 
         loss = None
         if y is not None:
@@ -198,7 +209,38 @@ class GPT(nn.Module):
                     sd[k].copy_(sd_hf[k])
 
         return model
+    
+    def configure_optimizer(self, weight_decay, learning_rate, device):
+        # all params that require grad (those that don't don't need to be optimized)
+        param_dict = {pn: p for pn, p in self.named_parameters() if p.requires_grad}
 
+        #create param groups, >=2d weight tensors decayed, 1d not.
+        #i.e. matmuls & embedding params decayed, while biases and layernorm not.
+        params_decayed = [p for _, p in param_dict.items() if p.dim() >= 2]
+        params_not_decayed = [p for _, p in param_dict.items() if p.dim() < 2]
+        optim_groups = [
+            {'params': params_decayed, 'weight_decay' : weight_decay},
+            {'params': params_not_decayed, 'weight_decay' : 0}
+        ]
+
+        number_decayed_params = sum(p.numel() for p in params_decayed)
+        number_not_decayed_params = sum(p.numel() for p in params_not_decayed)
+        print(f"number of decayed param tensors: {len(params_decayed)}, containing {number_decayed_params} total params")
+        print(f"number of not decayed param tensors: {len(params_not_decayed)}, containing {number_not_decayed_params} total params")
+
+        # Make AdamW optimizer: does weight decay decoupled from gradient so that weight decay effect isn't influenced by
+        # the moving exponential averages of gradient (Adam's per parameter normalization), 
+        # but remains an independent, uniform shrink the weights operation.
+        # Use fused AdamW if possible which instead of looping over all param tensors and launching a kernel for each to update its weights,
+        # it combines them all into 1 fused kernel to update them all together.
+
+        fused_available = 'fused' in inspect.signature(torch.optim.AdamW).parameters
+        use_fused = fused_available and device == "cuda"
+        print(f"using fused AdamW: {use_fused}")
+        optimizer = torch.optim.AdamW(optim_groups, lr=learning_rate, betas=(0.9, 0.95), eps=1e-8, fused=use_fused)
+
+        return optimizer
+    
 class DataLoaderLite:
     def __init__(self, B, T):
         self.B = B
@@ -237,17 +279,104 @@ torch.manual_seed(2003)
 if torch.cuda.is_available():
     torch.cuda.manual_seed(2003)
 
-train_loader = DataLoaderLite(4, 32)
+train_loader = DataLoaderLite(8, 1024)
+
+#utilize tensor cores in gpu to make matrix multiplications up to 8x faster by using TP32 instead of FP32
+#training speed up is only 25% tho, since all numbers are still being stored as FP32 and 
+# it takes way too long to ship them all around the GPU, so we're still memory bound (bandwith bottleneck)
+# only line of code needed, can leave all variables in FP32: makes it faster and slightly more approximate
+torch.set_float32_matmul_precision('high')
 
 #run input through model
-model = GPT(GPTConfig())
+#set vocab size to 50304, since much nicer number than 50257 (divisible by 2,4,,8,16,32,64 and 128), 
+# performs more calculations and a little bit more memory but riughly 7/8% speed up. 
+# This is since in CUDA many kernels use block tiles, meaning calculations are done in chunks of powers of 64.
+# If calculation doesn't nicely fit in, boundary kernels kick in to do last part but they are very inefficient. 
+# The network learns to drive the logits of the additional tokens to -inf, to give them all zero probability. 
+# Note this is the same for other tokens of the tokenizer that aren't present in the NN's trainin data.
+model = GPT(GPTConfig(vocab_size=50304))
 model.to(device)
-optimizer = torch.optim.AdamW(model.parameters(), lr = 3e-4)
-for i in range(50):
+
+# torch.compile gives more than 2x speed up here. 
+# Compiles entire network into one object so that it knows in advances what operations are going to be run,
+# optimizes this process in efficient code and throws out the inefficient step-by-step python interpreter.
+
+# Secondly it performs kernel fusion. A kernel is the actual low-level function that runs on the GPU (or CPU) 
+# to perform one specific computation: e.g., "add two tensors," "matmul two tensors," "apply ReLU."
+# When calling a torch function (e.g. matmul), nothing is computed in python, but pytorch dispatches a compiled kernel containing the
+# instructions/behavior/plan for what has to happen with what data (written in CUDA C++ for GPU, calling into cuBLASm or regular C++ for CPU).
+# The python call is a wrapper that picks the right kernel for the tensor's device and dtype, launches it and returns the result. 
+# Note that one GPU kernel is a function that is launched across / executed simultaneously by thousands of GPU cores/threads, 
+# each handling its own piece of the data.
+# So then, take for example the TanhGELU fcn, comprised of many successive element-wise op. With the regular python interpreter, 
+# pytorch steps through this step by step, each time taking the input out of HBM/VRAM, launch a kernel, move it to the GPU SRAM, compute the op, 
+# move back to HBM/VRAM and repeat -> a lot of memory moving. Torch.compile compiles (sees) all the code beforehand, 
+# so it knows everything that is coming succesively, so it creates one fused kernel, moves the input and all ops to be performed once
+# to the GPU, perform all the element wise ops in right order, and move the result back to HBM/VRAM once. --> saves A LOT of memory moving
+# so a lot nicer for the memory bandwith.
+model = torch.compile(model)
+
+max_steps = 50 #number of batches to process
+
+max_lr = 6e-4
+min_lr = 0.10*max_lr
+warmup_steps = 10
+
+def get_lr(step):
+    # 1). Linear warmup for warmup_steps steps
+    if step < warmup_steps:
+        return max_lr*(step+1) / warmup_steps
+    # 2) if it > lr_decay_iters, return min learning rate
+    # never reached now: lr decays through out entire training process (after linear warmup)
+    if step > max_steps:
+        return min_lr
+    # 3) in between, use cosine decay down to min learning rate
+    decay_ratio = (step - warmup_steps) / (max_steps - warmup_steps)
+    assert 0 <= decay_ratio <= 1
+    coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio)) # coeff starts at 1 and goes to 0
+    return min_lr + coeff * (max_lr - min_lr)
+
+
+
+# optimizer = torch.optim.AdamW(model.parameters(), lr = 3e-4)
+optimizer = model.configure_optimizer(weight_decay = 0.1, learning_rate = 6e-4, device = device)
+for step in range(max_steps):
+    t0 = time.time()
     x, y = train_loader.next_batch()
     x, y = x.to(device), y.to(device )
     optimizer.zero_grad()
-    logits, loss = model(x, y)
+    #casts allowed ops down to BF16, more reduced precision but boosts speed by another 20%, since a lot of tensors take up only half the memory
+    # so we can move around more tensors at same time (less memory bandwith bottleneck). 
+    #now uses BF16 fast multiply track in tensor cores since input in BF 16 and still FP32 for accumulation internallt, 
+    # and then at the end rounds to nearest BF16 to get the op's final output.
+    #note that ops that aren't allowed to be autocasted to BF16 (more precision sensitive) and that are FP32,
+    # will get converted to TF32 in tensor cores for still fast processing, by the earlier line.
+    with torch.autocast(device_type=device, dtype = torch.bfloat16):
+        logits, loss = model(x, y)
     loss.backward()
+    norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+    lr = get_lr(step)
+    for param_group in optimizer.param_groups:
+        param_group['lr'] = lr
     optimizer.step()
-    print(f"step: {i}, loss: {loss.item()}") #.item() moves the number(s) to cpu and makes it float
+    torch.cuda.synchronize()
+    t1 = time.time()
+    dt = (t1 - t0)*1000 # in ms
+    tokens_per_sec = (train_loader.B*train_loader.T) / (t1 - t0)
+    print(f"step: {step} | loss: {loss.item()} | lr: {lr:.4e} | norm: {norm:.4f} | time (ms): {dt:.2f} | tokens/s: {tokens_per_sec}") #.item() moves the number(s) to cpu and makes it float
+
+# autocast mixed precision, TF32 tensor cores, torch.compile, flash attention and using nice numbers sped up training about 5.6x!
+# moreover, this allows me to use a batch size of 16 instead of 8 on the L4 GPU.
+
+# Early in training everything is mostly random, and the model mainly just quickly learns biases to ignore the tokens that dont come
+# up in the training data (very often) and do use these tokens by increasing/decreasing their base logit (through bias). 
+# Since now it's just getting the marginal token distribution right, this is a property of the overall vocabulary freq
+# distribution, not any particular example, so the gradients of different examples essentially contain the same information 
+# (many similar tokens). Thus, we can use a smaller batch size to get roughly the same gradient signal.
+# Later in training the model learns harder, context dependent predictions which are unique per example;
+# given this context, which word comes next, rather than these words appear often and these don't. 
+# Now gradients of examples point in different directions (uncorrelated), so can use more examples per batch to get full signal.
+# Check out Gradient Noise Scale: Bcrit = variance of gradient estimates / gradient magnitude.
+# Thus, optimal batch sizes grows during training (and larger for harder tasks & larger models since more uncorrelated, context
+# specific signal to learn). This is why batch size warmup is used in LM training: start small since sufficient and compute-efficient,
+# and then increase as necessary. I don't use it hear since it complicates batch obtainal a lot. 
