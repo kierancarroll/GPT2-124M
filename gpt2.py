@@ -8,14 +8,6 @@ from transformers import GPT2LMHeadModel
 import time
 import inspect
 
-device = "cpu"
-if torch.cuda.is_available():
-    device = "cuda"
-elif torch.backends.mps.is_available():
-    device = "mps"
-
-print(f"using device: {device}")
-
 class CausalSelfAttention(nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -275,6 +267,30 @@ class DataLoaderLite:
 
         return x_batch, y_batch
 
+def get_lr(step):
+    # 1). Linear warmup for warmup_steps steps
+    if step < warmup_steps:
+        return max_lr*(step+1) / warmup_steps
+    # 2) if it > lr_decay_iters, return min learning rate
+    # never reached now: lr decays through out entire training process (after linear warmup)
+    if step > max_steps:
+        return min_lr
+    # 3) in between, use cosine decay down to min learning rate
+    decay_ratio = (step - warmup_steps) / (max_steps - warmup_steps)
+    assert 0 <= decay_ratio <= 1
+    coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio)) # coeff starts at 1 and goes to 0
+    return min_lr + coeff * (max_lr - min_lr)
+
+# ------------------------------------------- Training Run ! ------------------------------------------- #
+
+device = "cpu"
+if torch.cuda.is_available():
+    device = "cuda"
+elif torch.backends.mps.is_available():
+    device = "mps"
+
+print(f"using device: {device}")
+
 torch.manual_seed(2003)
 if torch.cuda.is_available():
     torch.cuda.manual_seed(2003)
@@ -287,8 +303,7 @@ train_loader = DataLoaderLite(8, 1024)
 # only line of code needed, can leave all variables in FP32: makes it faster and slightly more approximate
 torch.set_float32_matmul_precision('high')
 
-#run input through model
-#set vocab size to 50304, since much nicer number than 50257 (divisible by 2,4,,8,16,32,64 and 128), 
+# Set vocab size to 50304, since much nicer number than 50257 (divisible by 2,4,,8,16,32,64 and 128), 
 # performs more calculations and a little bit more memory but riughly 7/8% speed up. 
 # This is since in CUDA many kernels use block tiles, meaning calculations are done in chunks of powers of 64.
 # If calculation doesn't nicely fit in, boundary kernels kick in to do last part but they are very inefficient. 
@@ -300,7 +315,6 @@ model.to(device)
 # torch.compile gives more than 2x speed up here. 
 # Compiles entire network into one object so that it knows in advances what operations are going to be run,
 # optimizes this process in efficient code and throws out the inefficient step-by-step python interpreter.
-
 # Secondly it performs kernel fusion. A kernel is the actual low-level function that runs on the GPU (or CPU) 
 # to perform one specific computation: e.g., "add two tensors," "matmul two tensors," "apply ReLU."
 # When calling a torch function (e.g. matmul), nothing is computed in python, but pytorch dispatches a compiled kernel containing the
@@ -318,42 +332,42 @@ model = torch.compile(model)
 
 max_steps = 50 #number of batches to process
 
+total_tokens_in_batch = 524288 # nice number: 2**19 ~0.5M
+B = 8 # micro batch size
+T = 1024 # sequence length in batch
+
+assert total_tokens_in_batch % (B*T) == 0, "Total tokens in one batch should fit in exact number of smaller batches."
+grad_accum_steps = total_tokens_in_batch // (B*T)
+
+print(f" Total desired batchsize is {total_tokens_in_batch} tokens.")
+print(f"Running {grad_accum_steps} micro batches in one full macro batch.")
+
 max_lr = 6e-4
 min_lr = 0.10*max_lr
 warmup_steps = 10
-
-def get_lr(step):
-    # 1). Linear warmup for warmup_steps steps
-    if step < warmup_steps:
-        return max_lr*(step+1) / warmup_steps
-    # 2) if it > lr_decay_iters, return min learning rate
-    # never reached now: lr decays through out entire training process (after linear warmup)
-    if step > max_steps:
-        return min_lr
-    # 3) in between, use cosine decay down to min learning rate
-    decay_ratio = (step - warmup_steps) / (max_steps - warmup_steps)
-    assert 0 <= decay_ratio <= 1
-    coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio)) # coeff starts at 1 and goes to 0
-    return min_lr + coeff * (max_lr - min_lr)
-
 
 
 # optimizer = torch.optim.AdamW(model.parameters(), lr = 3e-4)
 optimizer = model.configure_optimizer(weight_decay = 0.1, learning_rate = 6e-4, device = device)
 for step in range(max_steps):
     t0 = time.time()
-    x, y = train_loader.next_batch()
-    x, y = x.to(device), y.to(device )
+    loss_accum = 0
     optimizer.zero_grad()
-    #casts allowed ops down to BF16, more reduced precision but boosts speed by another 20%, since a lot of tensors take up only half the memory
-    # so we can move around more tensors at same time (less memory bandwith bottleneck). 
-    #now uses BF16 fast multiply track in tensor cores since input in BF 16 and still FP32 for accumulation internallt, 
-    # and then at the end rounds to nearest BF16 to get the op's final output.
-    #note that ops that aren't allowed to be autocasted to BF16 (more precision sensitive) and that are FP32,
-    # will get converted to TF32 in tensor cores for still fast processing, by the earlier line.
-    with torch.autocast(device_type=device, dtype = torch.bfloat16):
-        logits, loss = model(x, y)
-    loss.backward()
+    # gradient accumulation to allow to process a batch of size 0.5M in one parameter update
+    for micro_step in range(grad_accum_steps):
+        x, y = train_loader.next_batch()
+        x, y = x.to(device), y.to(device )
+        #casts allowed ops down to BF16, more reduced precision but boosts speed by another 20%, since a lot of tensors take up only half the memory
+        # so we can move around more tensors at same time (less memory bandwith bottleneck). 
+        #now uses BF16 fast multiply track in tensor cores since input in BF 16 and still FP32 for accumulation internallt, 
+        # and then at the end rounds to nearest BF16 to get the op's final output.
+        #note that ops that aren't allowed to be autocasted to BF16 (more precision sensitive) and that are FP32,
+        # will get converted to TF32 in tensor cores for still fast processing, by the earlier line.
+        with torch.autocast(device_type=device, dtype = torch.bfloat16):
+            logits, loss = model(x, y)
+        loss = loss /  grad_accum_steps
+        loss_accum += loss.detach()
+        loss.backward()
     norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
     lr = get_lr(step)
     for param_group in optimizer.param_groups:
@@ -362,8 +376,8 @@ for step in range(max_steps):
     torch.cuda.synchronize()
     t1 = time.time()
     dt = (t1 - t0)*1000 # in ms
-    tokens_per_sec = (train_loader.B*train_loader.T) / (t1 - t0)
-    print(f"step: {step} | loss: {loss.item()} | lr: {lr:.4e} | norm: {norm:.4f} | time (ms): {dt:.2f} | tokens/s: {tokens_per_sec}") #.item() moves the number(s) to cpu and makes it float
+    tokens_per_sec = (train_loader.B*train_loader.T*grad_accum_steps) / (t1 - t0)
+    print(f"step: {step} | loss: {loss_accum.item()} | lr: {lr:.4e} | norm: {norm:.4f} | time (ms): {dt:.2f} | tokens/s: {tokens_per_sec}") #.item() moves the number(s) to cpu and makes it float
 
 # autocast mixed precision, TF32 tensor cores, torch.compile, flash attention and using nice numbers sped up training about 5.6x!
 # moreover, this allows me to use a batch size of 16 instead of 8 on the L4 GPU.
