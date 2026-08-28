@@ -7,6 +7,8 @@ import tiktoken
 from transformers import GPT2LMHeadModel
 import time
 import inspect
+import numpy as np
+import os
 
 class CausalSelfAttention(nn.Module):
     def __init__(self, config):
@@ -232,38 +234,46 @@ class GPT(nn.Module):
         optimizer = torch.optim.AdamW(optim_groups, lr=learning_rate, betas=(0.9, 0.95), eps=1e-8, fused=use_fused)
 
         return optimizer
+
+def load_shard(filename):
+    numpy_tensor = np.load(filename)
+    pytorch_tensor = torch.tensor(numpy_tensor).long() #expected format for layers above
+    return pytorch_tensor
     
 class DataLoaderLite:
-    def __init__(self, B, T):
+    def __init__(self, B, T, split):
         self.B = B
         self.T = T
 
-        with open('input.txt', 'r') as f:
-            text = f.read()
+        shards_list = os.listdir("edu_fineweb10B")
+        shards = sorted([s for s in shards_list if split in s])
+        shards = [os.path.join("edu_fineweb10B", s) for s in shards]
+        self.shards = shards
 
-        enc = tiktoken.get_encoding('gpt2')
-        self.tokens = enc.encode(text)
-
-        print(f"loaded {len(self.tokens)} tokens!")
-        print(f"1 epoch is {len(self.tokens) // (B*T)} batches")
+        assert (len(shards) > 0), f"no shards found with split {split}"
 
         # current batch step
-        self.current_step = 0
+        self.current_shard = 0
+        self.tokens = load_shard(self.shards[self.current_shard])
+        self.current_pos = B * T
+
 
     def next_batch(self):
         B, T = self.B, self.T
-        batch = torch.tensor(self.tokens[self.current_step:self.current_step + B*T+1])
+        batch = torch.tensor(self.tokens[self.current_pos:self.current_pos + B*T+1])
         x_batch = batch[:-1].view(B, T) #inputs
         y_batch = batch[1:].view(B, T) #targets
 
         #advance current position in text.
         # not by B*T+1 since last token wasn't trained on yet, only used as target (for last pos of training)
-        self.current_step += B*T 
+        self.current_pos += B*T 
 
         # if run out of bounds (within last B*T tokens of seq), cant form batch anymore (need B*T+1 tokens for that), so reset.
         # might ignore the last up to B*T tokens of text for training, but it is what it is
-        if  self.current_step + B*T + 1 > len(self.tokens):
-            self.current_step = 0
+        if  self.current_pos + B*T + 1 > len(self.tokens):
+            self.current_shard = (self.current_shard + 1) % len(self.shards)
+            self.tokens = load_shard(self.shards[self.current_shard])
+            self.current_pos = 0
 
         return x_batch, y_batch
 
@@ -295,7 +305,7 @@ torch.manual_seed(2003)
 if torch.cuda.is_available():
     torch.cuda.manual_seed(2003)
 
-train_loader = DataLoaderLite(8, 1024)
+train_loader = DataLoaderLite(8, 1024, split="train")
 
 #utilize tensor cores in gpu to make matrix multiplications up to 8x faster by using TP32 instead of FP32
 #training speed up is only 25% tho, since all numbers are still being stored as FP32 and 
@@ -344,7 +354,9 @@ print(f"Running {grad_accum_steps} micro batches in one full macro batch.")
 
 max_lr = 6e-4
 min_lr = 0.10*max_lr
-warmup_steps = 10
+warmup_steps = 715 # 374e19 (number of warmup tokens in GPT 2 paper) // 2**19 (tokens per step/macro batch)
+#is relatively mild since warm up over relatively longer period compared to GPT2 (since they process a total of 300B not 10B tokens)
+max_steps = 19073 # 10e9 (total unique tokens (do one pass over entire data)) // 2**19 (tokens per step/macro batch)
 
 
 # optimizer = torch.optim.AdamW(model.parameters(), lr = 3e-4)
