@@ -10,6 +10,10 @@ import inspect
 import numpy as np
 import os
 from hellaswag import render_example, iterate_examples
+from torch.utils.tensorboard import SummaryWriter
+from torch.distributed import init_process_group, destroy_process_group
+from torch.nn.parallel import DistributedDataParallel as DDP
+import torch.distributed as dist
 
 class CausalSelfAttention(nn.Module):
     def __init__(self, config):
@@ -205,7 +209,7 @@ class GPT(nn.Module):
 
         return model
     
-    def configure_optimizer(self, weight_decay, learning_rate, device):
+    def configure_optimizer(self, weight_decay, learning_rate, device_type):
         # all params that require grad (those that don't don't need to be optimized)
         param_dict = {pn: p for pn, p in self.named_parameters() if p.requires_grad}
 
@@ -220,8 +224,9 @@ class GPT(nn.Module):
 
         number_decayed_params = sum(p.numel() for p in params_decayed)
         number_not_decayed_params = sum(p.numel() for p in params_not_decayed)
-        print(f"number of decayed param tensors: {len(params_decayed)}, containing {number_decayed_params} total params")
-        print(f"number of not decayed param tensors: {len(params_not_decayed)}, containing {number_not_decayed_params} total params")
+        if master_process:
+            print(f"number of decayed param tensors: {len(params_decayed)}, containing {number_decayed_params} total params")
+            print(f"number of not decayed param tensors: {len(params_not_decayed)}, containing {number_not_decayed_params} total params")
 
         # Make AdamW optimizer: does weight decay decoupled from gradient so that weight decay effect isn't influenced by
         # the moving exponential averages of gradient (Adam's per parameter normalization), 
@@ -230,8 +235,9 @@ class GPT(nn.Module):
         # it combines them all into 1 fused kernel to update them all together.
 
         fused_available = 'fused' in inspect.signature(torch.optim.AdamW).parameters
-        use_fused = fused_available and device == "cuda"
-        print(f"using fused AdamW: {use_fused}")
+        use_fused = fused_available and device_type == "cuda"
+        if master_process:
+            print(f"using fused AdamW: {use_fused}")
         optimizer = torch.optim.AdamW(optim_groups, lr=learning_rate, betas=(0.9, 0.95), eps=1e-8, fused=use_fused)
 
         return optimizer
@@ -242,9 +248,11 @@ def load_shard(filename):
     return pytorch_tensor
     
 class DataLoaderLite:
-    def __init__(self, B, T, split):
+    def __init__(self, B, T, ddp_global_rank, num_processes, split):
         self.B = B
         self.T = T
+        self.ddp_global_rank = ddp_global_rank
+        self.num_processes = num_processes
 
         shards_list = os.listdir("edu_fineweb10B")
         shards = sorted([s for s in shards_list if split in s])
@@ -256,31 +264,31 @@ class DataLoaderLite:
         # current batch step
         self.current_shard = 0
         self.tokens = load_shard(self.shards[self.current_shard])
-        self.current_pos = B * T
+        self.current_pos = B * T * ddp_global_rank
 
     def reset(self):
-        self.current_pos = self.B * self.T
+        self.current_pos = self.B * self.T * self.ddp_global_rank
         if self.current_shard != 0 or not hasattr(self, 'tokens'):
             self.current_shard = 0
             self.tokens = load_shard(self.shards[self.current_shard])
 
 
     def next_batch(self):
-        B, T = self.B, self.T
+        B, T, ddp_global_rank, num_processes = self.B, self.T, self.ddp_global_rank, self.num_processes
         batch = self.tokens[self.current_pos:self.current_pos + B*T+1]
         x_batch = batch[:-1].view(B, T) #inputs
         y_batch = batch[1:].view(B, T) #targets
 
         #advance current position in text.
         # not by B*T+1 since last token wasn't trained on yet, only used as target (for last pos of training)
-        self.current_pos += B*T 
+        self.current_pos += B*T*num_processes
 
         # if run out of bounds (within last B*T tokens of seq), cant form batch anymore (need B*T+1 tokens for that), so reset.
         # might ignore the last up to B*T tokens of text for training, but it is what it is
-        if  self.current_pos + B*T + 1 > len(self.tokens):
+        if  self.current_pos + B*T*num_processes + 1 > len(self.tokens):
             self.current_shard = (self.current_shard + 1) % len(self.shards)
             self.tokens = load_shard(self.shards[self.current_shard])
-            self.current_pos = 0
+            self.current_pos = B*T*ddp_global_rank
 
         return x_batch, y_batch
 
@@ -320,21 +328,61 @@ def get_most_likely_row(tokens, mask, logits):
     return pred_norm
 
 # ------------------------------------------- Training Run ! ------------------------------------------- #
+start_time = time.time()
 
-device = "cpu"
-if torch.cuda.is_available():
-    device = "cuda"
-elif torch.backends.mps.is_available():
-    device = "mps"
+# set up DDP (distributed data parallel).
+# torchrun command sets the env variables RANK, LOCAL_RANK, and WORLD_SIZE
+ddp = int(os.environ.get('RANK', -1)) != -1 # is this a ddp run?
+if ddp:
+    assert torch.cuda.is_available(), "CUDA must be available for DDP"
+    init_process_group(backend='nccl')
+    ddp_global_rank = int(os.environ['RANK'])
+    ddp_local_rank = int(os.environ['LOCAL_RANK'])
+    ddp_world_size = int(os.environ['WORLD_SIZE'])
+    device = f'cuda:{ddp_local_rank}'
+    torch.cuda.set_device(device=device)
+    master_process = (ddp_global_rank == 0) # this process will do printing, logging, checkpointing etc.
 
-print(f"using device: {device}")
+else:
+    ddp_global_rank = 0
+    ddp_local_rank = 0
+    ddp_world_size = 1
+    master_process = True
+    device = "cpu"
+    if torch.cuda.is_available():
+        device = "cuda"
+    elif torch.backends.mps.is_available():
+        device = "mps"
+
+    print(f"using device: {device}")
+
+device_type = 'cuda' if device.startswith('cuda') else 'cpu'
+
+if master_process:
+    print(f"Using {ddp_world_size} gpu's for training!")
 
 torch.manual_seed(2003)
 if torch.cuda.is_available():
     torch.cuda.manual_seed(2003)
 
-train_loader = DataLoaderLite(8, 1024, split="train")
-val_loader = DataLoaderLite(8, 1024, split="val")
+max_steps = 50 #number of batches to process
+
+total_tokens_in_batch = 524288 # nice number: 2**19 ~0.5M
+B = 16 # micro batch size
+T = 1024 # sequence length in batch
+
+assert total_tokens_in_batch % (B*T*ddp_world_size) == 0, "Total tokens in one batch should fit in exact number of smaller batches over gpu's."
+grad_accum_steps = total_tokens_in_batch // (B*T*ddp_world_size)
+
+if master_process:
+    print(f" Total desired batchsize is {total_tokens_in_batch} tokens.")
+    print(f"Running {grad_accum_steps} micro batches in one full macro batch on a single gpu.")
+
+train_loader = DataLoaderLite(B, T, ddp_global_rank, ddp_world_size, split="train")
+val_loader = DataLoaderLite(B, T, ddp_global_rank, ddp_world_size, split="val")
+
+# load gpt2 tokenizer for encoding/decoding
+enc = tiktoken.get_encoding('gpt2')
 
 #utilize tensor cores in gpu to make matrix multiplications up to 8x faster by using TP32 instead of FP32
 #training speed up is only 25% tho, since all numbers are still being stored as FP32 and 
@@ -367,31 +415,22 @@ model.to(device)
 # so it knows everything that is coming succesively, so it creates one fused kernel, moves the input and all ops to be performed once
 # to the GPU, perform all the element wise ops in right order, and move the result back to HBM/VRAM once. --> saves A LOT of memory moving
 # so a lot nicer for the memory bandwith.
-use_compile = False
+use_compile = False # torch.compile interferes with HellaSwag eval and Generation.
 if use_compile:
     model = torch.compile(model)
 
-max_steps = 50 #number of batches to process
-
-total_tokens_in_batch = 524288 # nice number: 2**19 ~0.5M
-B = 8 # micro batch size
-T = 1024 # sequence length in batch
-
-assert total_tokens_in_batch % (B*T) == 0, "Total tokens in one batch should fit in exact number of smaller batches."
-grad_accum_steps = total_tokens_in_batch // (B*T)
-
-print(f" Total desired batchsize is {total_tokens_in_batch} tokens.")
-print(f"Running {grad_accum_steps} micro batches in one full macro batch.")
+if ddp:
+    model = DDP(model, device_ids=[ddp_local_rank])
+raw_model = model.module if ddp else model #model contains the raw (not wrapped with DDP() model)
 
 max_lr = 6e-4
 min_lr = 0.10*max_lr
-warmup_steps = 715 # 374e19 (number of warmup tokens in GPT 2 paper) // 2**19 (tokens per step/macro batch)
+warmup_steps = 10 # 374e19 (number of warmup tokens in GPT 2 paper) // 2**19 (tokens per step/macro batch)
 #is relatively mild since warm up over relatively longer period compared to GPT2 (since they process a total of 300B not 10B tokens)
-max_steps = 19073 # 10e9 (total unique tokens (do one pass over entire data)) // 2**19 (tokens per step/macro batch)
-
+max_steps = 50 # 10e9 (total unique tokens (do one pass over entire data)) // 2**19 (tokens per step/macro batch)
 
 # optimizer = torch.optim.AdamW(model.parameters(), lr = 3e-4)
-optimizer = model.configure_optimizer(weight_decay = 0.1, learning_rate = 6e-4, device = device)
+optimizer = raw_model.configure_optimizer(weight_decay = 0.1, learning_rate = 6e-4, device_type = device_type)
 
 # create log directory to write log stats to during training 
 log_directory = 'log'
@@ -403,15 +442,19 @@ with open(log_file, "w") as f: #open file so previous contents are erased
 #checkpoint path for logging latest checkpoint in case run fails
 checkpoint_path = os.path.join(log_directory, "latest_model_checkpoint.pt")
 
+tb_logdir = os.path.join("tb/runs/run0")
+os.makedirs(tb_logdir, exist_ok=True)
+writer = SummaryWriter(log_dir=tb_logdir)
+
 for step in range(max_steps):
     t0 = time.time()
 
     # validation step!
-    if (step % 250 == 0) or (step == max_steps - 1):
+    if (step % 20 == 0) or (step == max_steps - 1):
         model.eval()
         val_loader.reset()
         val_loss_accum = 0
-        val_loss_steps = 160 # 8*20 eval steps = 20 * 0.5M tokens processed for eval
+        val_loss_steps = 5 # 8*20 eval steps = 20 * 0.5M tokens processed for eval
         with torch.no_grad():
             for _ in range(val_loss_steps): 
                 x, y = val_loader.next_batch()
@@ -421,30 +464,39 @@ for step in range(max_steps):
                 loss = loss /  val_loss_steps
                 val_loss_accum += loss.detach()
 
-        print(f"Step: {step} | Validation Loss: {val_loss_accum:.4f}")
-        with open(log_file, "a") as f:
-            f.write(f"Step: {step} | Validation Loss: {val_loss_accum:.4f}\n")
+        if ddp:
+            # take average of all val_loss_accum across processes and then distribute that avg back to all of them
+            dist.all_reduce(val_loss_accum, op = dist.ReduceOp.AVG)
 
-        if (step > 0) and ((step % 2000 == 0) or (step == max_steps-1)): #save checkpoint model / final model
-            tmp = checkpoint_path + ".tmp"
-            checkpoint = {
-                "model": model.state_dict(),
-                "config": model.config,
-                "optimizer": optimizer.state_dict(),
-                "torch_seed": int("2003"),
-                "step": step,
-                "val_loss": val_loss_accum.item()
-            }
-            torch.save(checkpoint, tmp)
-            os.replace(tmp, checkpoint_path)
+        if master_process:
+            print(f"Step: {step} | Validation Loss: {val_loss_accum:.4f}")
+            writer.add_scalar("validation/loss", val_loss_accum, step)
+            with open(log_file, "a") as f:
+                f.write(f"Step: {step} | Validation Loss: {val_loss_accum:.4f}\n")
+
+            if (step > 0) and ((step % 20 == 0) or (step == max_steps-1)): #save checkpoint model / final model
+                tmp = checkpoint_path + ".tmp"
+                checkpoint = {
+                    "model": raw_model.state_dict(),
+                    "config": model.config,
+                    "optimizer": optimizer.state_dict(),
+                    "step": step,
+                    "val_loss": val_loss_accum.item()
+                }
+                torch.save(checkpoint, tmp)
+                os.replace(tmp, checkpoint_path)
 
     # Perform HellaSwag validation as well every 250 steps and at the end
-    if ((step % 250 == 0) or (step == max_steps - 1)) and (not use_compile):
+    if ((step % 20 == 0) or (step == max_steps - 1)) and (not use_compile):
         model.eval()
         num_correct = 0
         num_total = 0
 
         for i, example in enumerate(iterate_examples("val")):
+            # only process examples where i % ddp_world_size == ddp_rank
+            if i % ddp_world_size != ddp_global_rank:
+                continue
+
             _, tokens, mask, label = render_example(example)
             tokens = tokens.to(device)
             mask = mask.to(device)
@@ -455,21 +507,31 @@ for step in range(max_steps):
                     logits, loss = model(tokens)   
                 pred = get_most_likely_row(tokens, mask, logits)   
             num_total += 1
-            num_correct += int(pred == label)    
-        acc_norm = num_correct / num_total
+            num_correct += int(pred == label) 
 
-        print(f"HellaSwag accuracy: {num_correct}/{num_total}={acc_norm:.4f}")
-        with open (log_file, "a") as f:
-            f.write(f"Step: {step} | HellaSwag Accuracy: {acc_norm:.4f}\n")
+        if ddp:
+            num_total = torch.tensor(num_total, dtype=torch.long, device=device)
+            num_correct = torch.tensor(num_correct, dtype=torch.long, device=device)
+            dist.all_reduce(num_total, op = dist.ReduceOp.SUM)  
+            dist.all_reduce(num_correct, op = dist.ReduceOp.SUM) 
+            num_total = num_total.item()
+            num_correct = num_correct.item()
+
+        if master_process:
+            acc_norm = num_correct / num_total
+            print(f"HellaSwag accuracy: {num_correct}/{num_total}={acc_norm:.4f}")
+            writer.add_scalar("validation/HellaSwag Accuracy", acc_norm, step)
+            with open (log_file, "a") as f:
+                f.write(f"Step: {step} | HellaSwag Accuracy: {acc_norm:.4f}\n")
                   
 
     # Sample some seqs every 250 steps and at the end
-    if (step > 0) and (step % 250 == 0 or step == max_steps - 1) and (not use_compile):
+    if (step >= 0) and (step % 20 == 0 or step == max_steps - 1) and (not use_compile):
+        print("sampling!")
         model.eval()
         num_return_sequences = 5
         max_length = 32
 
-        enc = tiktoken.get_encoding('gpt2')
         #encode string text into tokens
         tokens = enc.encode("Hello, I'm a lanuage model,") # list of ints
         tokens = torch.tensor(tokens, dtype = torch.long) # (9,)
@@ -478,12 +540,12 @@ for step in range(max_steps):
 
         #Generate new text (sampling)!
         sample_rng = torch.Generator(device=device)
-        sample_rng.manual_seed(42)
+        sample_rng.manual_seed(42 + ddp_global_rank)
         while x.size(1) < max_length:
             # no need to keep track of gradients during evaluation
             with torch.no_grad():
                 #pass x through model
-                logits = model(x) # (B, T, vocab_size)
+                logits,_ = model(x) # (B, T, vocab_size)
                 # take logits at last position
                 logits_last_pos = logits[:, -1, :] # (B, 1, vocab_size)
                 #get probabilities
@@ -499,11 +561,14 @@ for step in range(max_steps):
 
         #print generated text
         print(f"Step {step} samples:")
+        samples = []
         for i in range(num_return_sequences):
             tokens = x[i, :max_length].tolist()
             decoded = enc.decode(tokens)
             print(f"sample {i}:", decoded)
-
+            samples.append(f"process {ddp_global_rank}, sample {i}: {decoded}")
+        if master_process:
+            writer.add_text("samples", "\n\n".join(samples),  step)
 
     # training step!
     model.train()
@@ -513,28 +578,48 @@ for step in range(max_steps):
     for micro_step in range(grad_accum_steps):
         x, y = train_loader.next_batch()
         x, y = x.to(device), y.to(device)
+        # DDP registers backward hooks that trigger all-reduce AVG operation on each parameters gradient as soon as it's computed
+        # during the .backward(). Due to gradient accumulation, it would synchronize this across GPU's/Nodes every micro_step,
+        # which is unneccessary expensive communication and highly inefficient. Thus, only on last step synchronize gradients.
+        if ddp:
+            model.require_backward_grad_sync = (micro_step == grad_accum_steps - 1)
         #casts allowed ops down to BF16, more reduced precision but boosts speed by another 20%, since a lot of tensors take up only half the memory
         # so we can move around more tensors at same time (less memory bandwith bottleneck). 
-        #now uses BF16 fast multiply track in tensor cores since input in BF 16 and still FP32 for accumulation internallt, 
+        #now uses BF16 fast multiply track in tensor cores since input in BF16 and still FP32 for accumulation internally, 
         # and then at the end rounds to nearest BF16 to get the op's final output.
         #note that ops that aren't allowed to be autocasted to BF16 (more precision sensitive) and that are FP32,
-        # will get converted to TF32 in tensor cores for still fast processing, by the earlier line.
+        # will still get converted to TF32 in tensor cores for still fast processing, by the earlier line.
         with torch.autocast(device_type=device, dtype = torch.bfloat16):
             logits, loss = model(x, y)
         loss = loss /  grad_accum_steps
         train_loss_accum += loss.detach()
         loss.backward()
+    if ddp:
+        dist.all_reduce(train_loss_accum, op = dist.ReduceOp.AVG)
     norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
     lr = get_lr(step)
     for param_group in optimizer.param_groups:
         param_group['lr'] = lr
     optimizer.step()
-    if device == 'cuda':
-        torch.cuda.synchronize()
+    if device_type == 'cuda':
+        torch.cuda.synchronize() # double checking to wait for the GPU to finish work
     t1 = time.time()
     dt = (t1 - t0)*1000 # in ms
-    tokens_per_sec = (train_loader.B*train_loader.T*grad_accum_steps) / (t1 - t0)
-    print(f"step: {step} | train loss: {train_loss_accum.item()} | lr: {lr:.4e} | norm: {norm:.4f} | time (ms): {dt:.2f} | tokens/s: {tokens_per_sec}") #.item() moves the number(s) to cpu and makes it float
+    tokens_per_sec = (train_loader.B*train_loader.T*grad_accum_steps*ddp_world_size) / (t1 - t0)
+    elpased_intermediate = time.time() - start_time # in s
+    h, rem = divmod(int(elpased_intermediate), 3600)
+    m, s = divmod(int(rem), 60)
+    if master_process:
+        writer.add_scalar("training/loss", train_loss_accum.item(), step)
+        writer.add_scalar("training/gradient norm", norm, step)
+        writer.add_scalar("training/tokens_per_sec", tokens_per_sec, step)
+        writer.add_scalar("training/step_time (ms)", dt, step)
+        print(f"step: {step} | train loss: {train_loss_accum.item()} | lr: {lr:.4e} | norm: {norm:.4f} | step time (ms): {dt:.2f} |"
+               f"total training time (ms): {h}h {m}m {s}s ({elpased_intermediate:.1f} s)| tokens/s: {tokens_per_sec}") #.item() moves the number(s) to cpu and makes it float
+
+if ddp:
+    #clean up process group nicely
+    destroy_process_group()
 
 # autocast mixed precision, TF32 tensor cores, torch.compile, flash attention and using nice numbers sped up training about 5.6x!
 # moreover, this allows me to use a batch size of 16 instead of 8 on the L4 GPU.
