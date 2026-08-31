@@ -9,6 +9,7 @@ import time
 import inspect
 import numpy as np
 import os
+from hellaswag import render_example, iterate_examples
 
 class CausalSelfAttention(nn.Module):
     def __init__(self, config):
@@ -257,10 +258,16 @@ class DataLoaderLite:
         self.tokens = load_shard(self.shards[self.current_shard])
         self.current_pos = B * T
 
+    def reset(self):
+        self.current_pos = self.B * self.T
+        if self.current_shard != 0 or not hasattr(self, 'tokens'):
+            self.current_shard = 0
+            self.tokens = load_shard(self.shards[self.current_shard])
+
 
     def next_batch(self):
         B, T = self.B, self.T
-        batch = torch.tensor(self.tokens[self.current_pos:self.current_pos + B*T+1])
+        batch = self.tokens[self.current_pos:self.current_pos + B*T+1]
         x_batch = batch[:-1].view(B, T) #inputs
         y_batch = batch[1:].view(B, T) #targets
 
@@ -291,6 +298,27 @@ def get_lr(step):
     coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio)) # coeff starts at 1 and goes to 0
     return min_lr + coeff * (max_lr - min_lr)
 
+# helper function for HellaSwag eval
+# takes tokens, mask, and logits, returns the index of the completion with the lowest loss
+def get_most_likely_row(tokens, mask, logits):
+    # evaluate the autoregressive loss at all positions
+    shift_logits = (logits[..., :-1, :]).contiguous()
+    shift_tokens = (tokens[..., 1:]).contiguous()
+    flat_shift_logits = shift_logits.view(-1, shift_logits.size(-1))
+    flat_shift_tokens = shift_tokens.view(-1)
+    shift_losses = F.cross_entropy(flat_shift_logits, flat_shift_tokens, reduction='none')
+    shift_losses = shift_losses.view(tokens.size(0), -1)
+    # now get the average loss just for the completion region (where mask == 1), in each row
+    shift_mask = (mask[..., 1:]).contiguous() # we must shift mask, so we start at the last prompt token
+    masked_shift_losses = shift_losses * shift_mask
+    # sum and divide by the number of 1s in the mask
+    sum_loss = masked_shift_losses.sum(dim=1)
+    avg_loss = sum_loss / shift_mask.sum(dim=1)
+    # now we have a loss for each of the 4 completions
+    # the one with the lowest loss should be the most likely
+    pred_norm = avg_loss.argmin().item()
+    return pred_norm
+
 # ------------------------------------------- Training Run ! ------------------------------------------- #
 
 device = "cpu"
@@ -306,6 +334,7 @@ if torch.cuda.is_available():
     torch.cuda.manual_seed(2003)
 
 train_loader = DataLoaderLite(8, 1024, split="train")
+val_loader = DataLoaderLite(8, 1024, split="val")
 
 #utilize tensor cores in gpu to make matrix multiplications up to 8x faster by using TP32 instead of FP32
 #training speed up is only 25% tho, since all numbers are still being stored as FP32 and 
@@ -338,7 +367,9 @@ model.to(device)
 # so it knows everything that is coming succesively, so it creates one fused kernel, moves the input and all ops to be performed once
 # to the GPU, perform all the element wise ops in right order, and move the result back to HBM/VRAM once. --> saves A LOT of memory moving
 # so a lot nicer for the memory bandwith.
-model = torch.compile(model)
+use_compile = False
+if use_compile:
+    model = torch.compile(model)
 
 max_steps = 50 #number of batches to process
 
@@ -361,14 +392,127 @@ max_steps = 19073 # 10e9 (total unique tokens (do one pass over entire data)) //
 
 # optimizer = torch.optim.AdamW(model.parameters(), lr = 3e-4)
 optimizer = model.configure_optimizer(weight_decay = 0.1, learning_rate = 6e-4, device = device)
+
+# create log directory to write log stats to during training 
+log_directory = 'log'
+log_file = os.path.join(log_directory, f"log.txt")
+os.makedirs(log_directory, exist_ok=True)
+with open(log_file, "w") as f: #open file so previous contents are erased
+    pass
+
+#checkpoint path for logging latest checkpoint in case run fails
+checkpoint_path = os.path.join(log_directory, "latest_model_checkpoint.pt")
+
 for step in range(max_steps):
     t0 = time.time()
-    loss_accum = 0
+
+    # validation step!
+    if (step % 250 == 0) or (step == max_steps - 1):
+        model.eval()
+        val_loader.reset()
+        val_loss_accum = 0
+        val_loss_steps = 160 # 8*20 eval steps = 20 * 0.5M tokens processed for eval
+        with torch.no_grad():
+            for _ in range(val_loss_steps): 
+                x, y = val_loader.next_batch()
+                x, y = x.to(device), y.to(device)
+                with torch.autocast(device_type=device, dtype = torch.bfloat16):
+                    logits, loss = model(x, y)
+                loss = loss /  val_loss_steps
+                val_loss_accum += loss.detach()
+
+        print(f"Step: {step} | Validation Loss: {val_loss_accum:.4f}")
+        with open(log_file, "a") as f:
+            f.write(f"Step: {step} | Validation Loss: {val_loss_accum:.4f}\n")
+
+        if (step > 0) and ((step % 2000 == 0) or (step == max_steps-1)): #save checkpoint model / final model
+            tmp = checkpoint_path + ".tmp"
+            checkpoint = {
+                "model": model.state_dict(),
+                "config": model.config,
+                "optimizer": optimizer.state_dict(),
+                "torch_seed": int("2003"),
+                "step": step,
+                "val_loss": val_loss_accum.item()
+            }
+            torch.save(checkpoint, tmp)
+            os.replace(tmp, checkpoint_path)
+
+    # Perform HellaSwag validation as well every 250 steps and at the end
+    if ((step % 250 == 0) or (step == max_steps - 1)) and (not use_compile):
+        model.eval()
+        num_correct = 0
+        num_total = 0
+
+        for i, example in enumerate(iterate_examples("val")):
+            _, tokens, mask, label = render_example(example)
+            tokens = tokens.to(device)
+            mask = mask.to(device)
+
+            # create own prediction for example
+            with torch.no_grad():
+                with torch.autocast(device_type=device, dtype = torch.bfloat16):
+                    logits, loss = model(tokens)   
+                pred = get_most_likely_row(tokens, mask, logits)   
+            num_total += 1
+            num_correct += int(pred == label)    
+        acc_norm = num_correct / num_total
+
+        print(f"HellaSwag accuracy: {num_correct}/{num_total}={acc_norm:.4f}")
+        with open (log_file, "a") as f:
+            f.write(f"Step: {step} | HellaSwag Accuracy: {acc_norm:.4f}\n")
+                  
+
+    # Sample some seqs every 250 steps and at the end
+    if (step > 0) and (step % 250 == 0 or step == max_steps - 1) and (not use_compile):
+        model.eval()
+        num_return_sequences = 5
+        max_length = 32
+
+        enc = tiktoken.get_encoding('gpt2')
+        #encode string text into tokens
+        tokens = enc.encode("Hello, I'm a lanuage model,") # list of ints
+        tokens = torch.tensor(tokens, dtype = torch.long) # (9,)
+        tokens = tokens.unsqueeze(0).repeat(num_return_sequences, 1) # (5, 9)
+        x = tokens.to(device)
+
+        #Generate new text (sampling)!
+        sample_rng = torch.Generator(device=device)
+        sample_rng.manual_seed(42)
+        while x.size(1) < max_length:
+            # no need to keep track of gradients during evaluation
+            with torch.no_grad():
+                #pass x through model
+                logits = model(x) # (B, T, vocab_size)
+                # take logits at last position
+                logits_last_pos = logits[:, -1, :] # (B, 1, vocab_size)
+                #get probabilities
+                probs = F.softmax(logits_last_pos, dim = -1) # (B, 1, vocab_size)
+                # get topk (k=50) tokens, huggingface default
+                topk_probs, topk_indices = torch.topk(probs, 50, dim = -1) # both (B, topk) = (5, 50)
+                # sample token from top 50 tokens
+                indices = torch.multinomial(topk_probs, 1, generator=sample_rng) # (B, 1)
+                # gather corresponding token indices
+                new_token_indices = torch.gather(topk_indices, -1, indices)
+                #append new tokens to sequences
+                x = torch.cat([x, new_token_indices], dim = 1)
+
+        #print generated text
+        print(f"Step {step} samples:")
+        for i in range(num_return_sequences):
+            tokens = x[i, :max_length].tolist()
+            decoded = enc.decode(tokens)
+            print(f"sample {i}:", decoded)
+
+
+    # training step!
+    model.train()
+    train_loss_accum = 0
     optimizer.zero_grad()
     # gradient accumulation to allow to process a batch of size 0.5M in one parameter update
     for micro_step in range(grad_accum_steps):
         x, y = train_loader.next_batch()
-        x, y = x.to(device), y.to(device )
+        x, y = x.to(device), y.to(device)
         #casts allowed ops down to BF16, more reduced precision but boosts speed by another 20%, since a lot of tensors take up only half the memory
         # so we can move around more tensors at same time (less memory bandwith bottleneck). 
         #now uses BF16 fast multiply track in tensor cores since input in BF 16 and still FP32 for accumulation internallt, 
@@ -378,18 +522,19 @@ for step in range(max_steps):
         with torch.autocast(device_type=device, dtype = torch.bfloat16):
             logits, loss = model(x, y)
         loss = loss /  grad_accum_steps
-        loss_accum += loss.detach()
+        train_loss_accum += loss.detach()
         loss.backward()
     norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
     lr = get_lr(step)
     for param_group in optimizer.param_groups:
         param_group['lr'] = lr
     optimizer.step()
-    torch.cuda.synchronize()
+    if device == 'cuda':
+        torch.cuda.synchronize()
     t1 = time.time()
     dt = (t1 - t0)*1000 # in ms
     tokens_per_sec = (train_loader.B*train_loader.T*grad_accum_steps) / (t1 - t0)
-    print(f"step: {step} | loss: {loss_accum.item()} | lr: {lr:.4e} | norm: {norm:.4f} | time (ms): {dt:.2f} | tokens/s: {tokens_per_sec}") #.item() moves the number(s) to cpu and makes it float
+    print(f"step: {step} | train loss: {train_loss_accum.item()} | lr: {lr:.4e} | norm: {norm:.4f} | time (ms): {dt:.2f} | tokens/s: {tokens_per_sec}") #.item() moves the number(s) to cpu and makes it float
 
 # autocast mixed precision, TF32 tensor cores, torch.compile, flash attention and using nice numbers sped up training about 5.6x!
 # moreover, this allows me to use a batch size of 16 instead of 8 on the L4 GPU.
